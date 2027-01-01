@@ -26,53 +26,62 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
     steps:
-      - name: Dispatch package workflow and retry while no runner is assigned
+      - name: Dispatch package workflow and retry when no runner is assigned
         run: |
           set -uo pipefail
-          for attempt in $(seq 1 15); do
+          attempt=1
+          while [ "$attempt" -le 15 ]; do
+            start_ts=$(date -u +%s)
             echo "=== attempt $attempt: dispatching package ==="
             before=$(gh run list --repo "$REPO" --workflow package.yml --limit 1 --json databaseId --jq '.[0].databaseId // 0')
             if ! gh workflow run package.yml --repo "$REPO" --ref main \
-              -f os=macos -f page_size=16k -f ram=12gb -f init_data=true; then
+                 -f os=macos -f page_size=16k -f ram=12gb -f init_data=true; then
               echo "dispatch failed; retrying shortly"
               sleep 30
+              attempt=$((attempt + 1))
               continue
             fi
             run=""
             for i in $(seq 1 30); do
               sleep 4
-              run=$(gh run list --repo "$REPO" --workflow package.yml --limit 1 --json databaseId --jq '.[0].databaseId')
-              if [ -n "$run" ] && [ "$run" != "$before" ]; then break; fi
-              run=""
+              latest=$(gh run list --repo "$REPO" --workflow package.yml --limit 1 --json databaseId --jq '.[0].databaseId // 0')
+              if [ -n "$latest" ] && [ "$latest" != "$before" ] && [ "$latest" != "0" ]; then
+                run="$latest"
+                break
+              fi
             done
             if [ -z "$run" ]; then
               echo "could not observe a new package run"
+              attempt=$((attempt + 1))
               continue
             fi
             echo "watching run $run"
+            conclusion=""
             while true; do
-              read -r status conclusion created < <(gh run view "$run" --repo "$REPO" --json status,conclusion,createdAt --jq '[.status, (.conclusion // ""), .createdAt] | @tsv')
+              info=$(gh run view "$run" --repo "$REPO" --json status,conclusion --jq '.status + "|" + (.conclusion // "")')
+              status=${info%%|*}
+              conclusion=${info#*|}
               now=$(date -u +%s)
-              created_s=$(date -u -d "$created" +%s)
-              waited=$((now - created_s))
-              echo "[$(date -u +%H:%M:%S)] status=$status conclusion=${conclusion:-none} waited=${waited}s"
+              elapsed=$((now - start_ts))
+              echo "[$(date -u +%H:%M:%S)] status=${status:-unknown} conclusion=${conclusion:-none} elapsed=${elapsed}s"
               if [ "$status" = "completed" ]; then break; fi
-              if [ "$status" = "queued" ] && [ "$waited" -ge 720 ]; then
-                echo "no runner after ${waited}s; cancelling queued run to try again"
-                gh run cancel "$run" --repo "$REPO" >/dev/null 2>&1 || true
-                sleep 12
-                conclusion="cancelled"
-                break
-              fi
               sleep 20
             done
-            if [ "$status" = "completed" ] && [ "$conclusion" != "cancelled" ] && [ -n "$conclusion" ]; then
-              echo "=== package run $run completed with result: $conclusion ==="
+            if [ -n "$conclusion" ] && [ "$conclusion" != "cancelled" ] && [ "$conclusion" != "null" ]; then
+              echo "=== package run $run finished: $conclusion ==="
               gh run view "$run" --repo "$REPO" --json conclusion,jobs --jq '.jobs[] | "job \(.name): \(.conclusion // .status)"' || true
               exit 0
             fi
+            # A run cancelled without a runner is the only retryable outcome.
+            # Wait out the rest of a 15-minute window before trying again.
+            now=$(date -u +%s)
+            elapsed=$((now - start_ts))
+            if [ "$elapsed" -lt 900 ]; then
+              echo "run $run was cancelled early; waiting $((900 - elapsed))s before next attempt"
+              sleep $((900 - elapsed))
+            fi
             echo "=== run $run did not get a runner; trying again ==="
-            sleep 15
+            attempt=$((attempt + 1))
           done
           echo "=== gave up after retries ==="
           exit 1
