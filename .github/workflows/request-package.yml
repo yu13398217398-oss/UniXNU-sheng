@@ -1,0 +1,28 @@
+name: request package
+
+# Pushing a change to .github/package-request.yml asks GitHub to dispatch the
+# upstream package workflow on the current main branch.
+
+on:
+  push:
+    paths:
+      - '.github/package-request.yml'
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dispatch package workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh workflow run package.yml --repo "$REPO" --ref main \
+            -f os=macos -f page_size=16k -f ram=12gb -f init_data=true
+          sleep 5
+          gh run list --repo "$REPO" --workflow package.yml --limit 3
