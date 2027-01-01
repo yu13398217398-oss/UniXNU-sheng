@@ -1,8 +1,8 @@
 name: publish images
 
 # Pushing .github/publish-request.txt downloads the images artifact from the
-# latest successful package run and attaches it to a prerelease so it can be
-# downloaded without an authenticated GitHub session.
+# latest successful package run and attaches its files to a prerelease so they
+# can be downloaded without an authenticated GitHub session.
 
 on:
   push:
@@ -51,5 +51,7 @@ jobs:
               --notes "Automated upload of the images-macos-16k-12gb artifact from package run ${RUN_ID}." \
               --prerelease
           fi
-          gh release upload "$tag" --repo "$REPO" out/images/* --clobber
+          mapfile -t files < <(find out/images -type f | sort)
+          printf 'uploading: %s\n' "${files[@]}"
+          gh release upload "$tag" --repo "$REPO" "${files[@]}" --clobber
           gh release view "$tag" --repo "$REPO" --json url,assets --jq '{url, assets: [.assets[].name]}'
