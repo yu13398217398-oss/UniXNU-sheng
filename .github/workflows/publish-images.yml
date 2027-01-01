@@ -1,0 +1,55 @@
+name: publish images
+
+# Pushing .github/publish-request.txt downloads the images artifact from the
+# latest successful package run and attaches it to a prerelease so it can be
+# downloaded without an authenticated GitHub session.
+
+on:
+  push:
+    paths:
+      - '.github/publish-request.txt'
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: publish-images
+  cancel-in-progress: true
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Find latest successful package run
+        id: find
+        run: |
+          set -euo pipefail
+          run=$(gh run list --repo "$REPO" --workflow package.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "latest successful package run: $run"
+      - name: Download images artifact
+        env:
+          RUN_ID: ${{ steps.find.outputs.run }}
+        run: |
+          set -euo pipefail
+          mkdir -p out/images
+          gh run download "$RUN_ID" --repo "$REPO" -n images-macos-16k-12gb -D out/images
+          find out -type f -printf '%p %s\n'
+      - name: Publish release assets
+        env:
+          RUN_ID: ${{ steps.find.outputs.run }}
+        run: |
+          set -euo pipefail
+          tag="ci-images-${RUN_ID}"
+          if ! gh release view "$tag" --repo "$REPO" >/dev/null 2>&1; then
+            gh release create "$tag" --repo "$REPO" \
+              --title "macOS images from package run ${RUN_ID}" \
+              --notes "Automated upload of the images-macos-16k-12gb artifact from package run ${RUN_ID}." \
+              --prerelease
+          fi
+          gh release upload "$tag" --repo "$REPO" out/images/* --clobber
+          gh release view "$tag" --repo "$REPO" --json url,assets --jq '{url, assets: [.assets[].name]}'
