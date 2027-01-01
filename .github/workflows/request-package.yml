@@ -2,8 +2,9 @@ name: request package
 
 # Pushing a change to .github/package-request.yml asks GitHub to dispatch the
 # upstream package workflow on main. While GitHub's hosted arm64 macOS runners
-# are short on capacity (jobs stay queued 15 minutes and are then cancelled
-# with no runner), this workflow retries a fresh dispatch a few times.
+# are short on capacity (jobs stay queued 15 minutes and are then ended with
+# "The job was not acquired by Runner of type hosted"), this workflow retries a
+# fresh dispatch until a runner actually starts the build.
 
 on:
   push:
@@ -30,7 +31,7 @@ jobs:
         run: |
           set -uo pipefail
           attempt=1
-          while [ "$attempt" -le 15 ]; do
+          while [ "$attempt" -le 20 ]; do
             start_ts=$(date -u +%s)
             echo "=== attempt $attempt: dispatching package ==="
             before=$(gh run list --repo "$REPO" --workflow package.yml --limit 1 --json databaseId --jq '.[0].databaseId // 0')
@@ -67,20 +68,26 @@ jobs:
               if [ "$status" = "completed" ]; then break; fi
               sleep 20
             done
-            if [ -n "$conclusion" ] && [ "$conclusion" != "cancelled" ] && [ "$conclusion" != "null" ]; then
+            retryable=0
+            if [ "$conclusion" = "cancelled" ] || [ "$conclusion" = "null" ] || [ -z "$conclusion" ]; then
+              retryable=1
+            elif [ "$conclusion" = "failure" ]; then
+              steps=$(gh run view "$run" --repo "$REPO" --json jobs --jq '([.jobs[].steps[]?] | length)' 2>/dev/null || echo 99)
+              echo "failed with ${steps} recorded step(s)"
+              if [ "$steps" = "0" ]; then retryable=1; fi
+            fi
+            if [ "$retryable" = "0" ]; then
               echo "=== package run $run finished: $conclusion ==="
               gh run view "$run" --repo "$REPO" --json conclusion,jobs --jq '.jobs[] | "job \(.name): \(.conclusion // .status)"' || true
               exit 0
             fi
-            # A run cancelled without a runner is the only retryable outcome.
-            # Wait out the rest of a 15-minute window before trying again.
             now=$(date -u +%s)
             elapsed=$((now - start_ts))
             if [ "$elapsed" -lt 900 ]; then
-              echo "run $run was cancelled early; waiting $((900 - elapsed))s before next attempt"
+              echo "run $run ended before its window; waiting $((900 - elapsed))s before next attempt"
               sleep $((900 - elapsed))
             fi
-            echo "=== run $run did not get a runner; trying again ==="
+            echo "=== run $run got no runner ($conclusion); trying again ==="
             attempt=$((attempt + 1))
           done
           echo "=== gave up after retries ==="
