@@ -1,7 +1,9 @@
 name: request package
 
 # Pushing a change to .github/package-request.yml asks GitHub to dispatch the
-# upstream package workflow on the current main branch.
+# upstream package workflow on main. While GitHub's hosted arm64 macOS runners
+# are short on capacity (jobs stay queued 15 minutes and are then cancelled
+# with no runner), this workflow retries a fresh dispatch a few times.
 
 on:
   push:
@@ -12,17 +14,65 @@ permissions:
   actions: write
   contents: read
 
+concurrency:
+  group: request-package
+  cancel-in-progress: true
+
 jobs:
   dispatch:
     runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
     steps:
-      - name: Dispatch package workflow
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
+      - name: Dispatch package workflow and retry while no runner is assigned
         run: |
-          set -euo pipefail
-          gh workflow run package.yml --repo "$REPO" --ref main \
-            -f os=macos -f page_size=16k -f ram=12gb -f init_data=true
-          sleep 5
-          gh run list --repo "$REPO" --workflow package.yml --limit 3
+          set -uo pipefail
+          for attempt in $(seq 1 15); do
+            echo "=== attempt $attempt: dispatching package ==="
+            before=$(gh run list --repo "$REPO" --workflow package.yml --limit 1 --json databaseId --jq '.[0].databaseId // 0')
+            if ! gh workflow run package.yml --repo "$REPO" --ref main \
+              -f os=macos -f page_size=16k -f ram=12gb -f init_data=true; then
+              echo "dispatch failed; retrying shortly"
+              sleep 30
+              continue
+            fi
+            run=""
+            for i in $(seq 1 30); do
+              sleep 4
+              run=$(gh run list --repo "$REPO" --workflow package.yml --limit 1 --json databaseId --jq '.[0].databaseId')
+              if [ -n "$run" ] && [ "$run" != "$before" ]; then break; fi
+              run=""
+            done
+            if [ -z "$run" ]; then
+              echo "could not observe a new package run"
+              continue
+            fi
+            echo "watching run $run"
+            while true; do
+              read -r status conclusion created < <(gh run view "$run" --repo "$REPO" --json status,conclusion,createdAt --jq '[.status, (.conclusion // ""), .createdAt] | @tsv')
+              now=$(date -u +%s)
+              created_s=$(date -u -d "$created" +%s)
+              waited=$((now - created_s))
+              echo "[$(date -u +%H:%M:%S)] status=$status conclusion=${conclusion:-none} waited=${waited}s"
+              if [ "$status" = "completed" ]; then break; fi
+              if [ "$status" = "queued" ] && [ "$waited" -ge 720 ]; then
+                echo "no runner after ${waited}s; cancelling queued run to try again"
+                gh run cancel "$run" --repo "$REPO" >/dev/null 2>&1 || true
+                sleep 12
+                conclusion="cancelled"
+                break
+              fi
+              sleep 20
+            done
+            if [ "$status" = "completed" ] && [ "$conclusion" != "cancelled" ] && [ -n "$conclusion" ]; then
+              echo "=== package run $run completed with result: $conclusion ==="
+              gh run view "$run" --repo "$REPO" --json conclusion,jobs --jq '.jobs[] | "job \(.name): \(.conclusion // .status)"' || true
+              exit 0
+            fi
+            echo "=== run $run did not get a runner; trying again ==="
+            sleep 15
+          done
+          echo "=== gave up after retries ==="
+          exit 1
