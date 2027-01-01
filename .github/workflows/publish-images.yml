@@ -1,8 +1,9 @@
 name: publish images
 
-# Pushing .github/publish-request.txt downloads the images artifact from the
-# latest successful package run and attaches its files to a prerelease so they
-# can be downloaded without an authenticated GitHub session.
+# Pushing .github/publish-request.txt downloads the images and installation
+# seed artifacts from the latest successful package run and attaches their
+# files to a prerelease so they can be downloaded without an authenticated
+# GitHub session.
 
 on:
   push:
@@ -31,13 +32,14 @@ jobs:
           run=$(gh run list --repo "$REPO" --workflow package.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId')
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "latest successful package run: $run"
-      - name: Download images artifact
+      - name: Download artifacts
         env:
           RUN_ID: ${{ steps.find.outputs.run }}
         run: |
           set -euo pipefail
-          mkdir -p out/images
+          mkdir -p out/images out/seed
           gh run download "$RUN_ID" --repo "$REPO" -n images-macos-16k-12gb -D out/images
+          gh run download "$RUN_ID" --repo "$REPO" -n installation-seed-macos-16k -D out/seed
           find out -type f -printf '%p %s\n'
       - name: Publish release assets
         env:
@@ -48,10 +50,10 @@ jobs:
           if ! gh release view "$tag" --repo "$REPO" >/dev/null 2>&1; then
             gh release create "$tag" --repo "$REPO" \
               --title "macOS images from package run ${RUN_ID}" \
-              --notes "Automated upload of the images-macos-16k-12gb artifact from package run ${RUN_ID}." \
+              --notes "Automated upload of the images-macos-16k-12gb and installation-seed-macos-16k artifacts from package run ${RUN_ID}." \
               --prerelease
           fi
-          mapfile -t files < <(find out/images -type f | sort)
+          mapfile -t files < <(find out/images out/seed -type f | sort)
           printf 'uploading: %s\n' "${files[@]}"
           gh release upload "$tag" --repo "$REPO" "${files[@]}" --clobber
           gh release view "$tag" --repo "$REPO" --json url,assets --jq '{url, assets: [.assets[].name]}'
