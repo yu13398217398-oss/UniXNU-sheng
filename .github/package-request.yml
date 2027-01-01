@@ -1,4 +1,4 @@
 # Request file for the package workflow.
 # Inputs: os=macos page_size=16k ram=12gb init_data=true
 # Touch (edit a comment and push) to dispatch another package run.
-request: 1
+request: 2
